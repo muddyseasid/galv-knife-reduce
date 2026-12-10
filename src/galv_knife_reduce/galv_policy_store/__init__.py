@@ -5,6 +5,8 @@ from .dto import (
     CoilShardCommit,
     CommitOutcome,
     GalvPolicyVersion,
+    MixedPackCommit,
+    MixedPackCommitOutcome,
     OptimisticVersionConflictError,
     PolicyNotFoundError,
 )
@@ -16,6 +18,8 @@ __all__ = [
     "CommitOutcome",
     "GalvPolicyStore",
     "GalvPolicyVersion",
+    "MixedPackCommit",
+    "MixedPackCommitOutcome",
     "OptimisticVersionConflictError",
     "PolicyNotFoundError",
 ]

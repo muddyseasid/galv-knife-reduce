@@ -108,3 +108,44 @@ class CommitOutcome:
     policy_version: int
     batch_id: str
     commit: CoilShardCommit
+
+
+@dataclass(frozen=True)
+class MixedPackCommit:
+    """Idempotent committed cross-grade mixed packing checkpoint (per-group accumulator payload)."""
+
+    pack_id: str
+    strategy: str
+    policy_version: int
+    watermark_ms: int
+    group_count: int
+    active_count: int
+    digest: str
+    payload_json: str
+    decision_json: str = "{}"
+    retracted: bool = False
+    committed_ts_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pack_id": self.pack_id,
+            "strategy": self.strategy,
+            "policy_version": self.policy_version,
+            "watermark_ms": self.watermark_ms,
+            "group_count": self.group_count,
+            "active_count": self.active_count,
+            "digest": self.digest,
+            "decision_json": self.decision_json,
+            "retracted": self.retracted,
+            "committed_ts_ms": self.committed_ts_ms,
+        }
+
+
+@dataclass(frozen=True)
+class MixedPackCommitOutcome:
+    """Result of an atomic mixed pack commit with idempotency detection."""
+
+    applied: bool
+    idempotent_replay: bool
+    pack_id: str
+    commit: MixedPackCommit

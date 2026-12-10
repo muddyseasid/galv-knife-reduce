@@ -38,6 +38,10 @@ class StripCoilIntakeService:
             return MaskedFrameRecord(frame, False, FrameRejectReason.PADDING_SLOT)
         if frame.is_weld_seam:
             return MaskedFrameRecord(frame, False, FrameRejectReason.WELD_SEAM)
+        if frame.is_empty_measurement:
+            return MaskedFrameRecord(frame, False, FrameRejectReason.EMPTY_MEASUREMENT)
+        if frame.is_late_reading:
+            return MaskedFrameRecord(frame, False, FrameRejectReason.LATE_READING)
         if not frame.mask_valid:
             return MaskedFrameRecord(frame, False, FrameRejectReason.EXPLICIT_MASK)
         if frame.zone_idx < 0 or frame.zone_idx > config.max_zone_idx:
@@ -103,7 +107,8 @@ class StripCoilIntakeService:
             token = (
                 f"{item.coil_id}|{item.zone_idx}|{item.ts_ms}|"
                 f"{item.coating_gsm:.12g}|{item.air_pressure_kpa:.12g}|"
-                f"{item.lip_gap_mm:.12g}|{item.dross_logit:.12g}\n"
+                f"{item.lip_gap_mm:.12g}|{item.dross_logit:.12g}|"
+                f"{item.packing_group_id}\n"
             )
             digest_hasher.update(token.encode("utf-8"))
 
@@ -143,6 +148,10 @@ class StripCoilIntakeService:
                 is_padding=frame.is_padding,
                 mask_valid=frame.mask_valid,
                 shard_id=f"shard-{shard_idx}",
+                packing_group_id=frame.packing_group_id,
+                is_empty_measurement=frame.is_empty_measurement,
+                is_late_reading=frame.is_late_reading,
+                grade=frame.grade,
             )
             buckets[shard_idx].append(retagged)
         return buckets

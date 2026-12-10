@@ -25,6 +25,7 @@
 1. `galv_policies`：主键 `version`，记录目标克重、基线偏置、额定风压、额定狭缝、锌渣 z-score 阈值、步长、裁剪上限、衰减系数与激活标志 `is_active`。
 2. `coil_shards`：主键 `batch_id`，外键关联 `galv_policies(version)`，记录分片标识、水位、有效帧数、隔离卷数、确定性摘要 `digest`、序列化负载及撤回标志 `retracted`。
 3. `coating_audit_rows`：自增主键 `row_id`，记录 `POLICY_BOOTSTRAP`、`BATCH_COMMIT`、`IDEMPOTENT_REPLAY`、`SHARD_RETRACT`、`POLICY_SWITCH`、`POLICY_ROLLBACK` 审计事件。
+4. `mixed_pack_commits`（二期）：主键 `pack_id`，记录裁定策略 `strategy`、策略版本、水位、牌号组数 `group_count`、有效帧数、确定性摘要 `digest`、含每个 `packing_group_id` 全量 O(区段) 补偿累加器标量状态的 `payload_json`、裁定 `decision_json`、撤回标志 `retracted` 与提交时间；配套审计事件 `MIXED_PACK_COMMIT`、`MIXED_PACK_REPLAY`、`MIXED_PACK_RETRACT`。同一 `pack_id` 摘要/负载冲突抛 `ValueError`（HTTP 400）。
 
 ## 4. CLI 与 HTTP 契约
 
@@ -42,8 +43,16 @@
 - `404 Not Found`：路由不存在、目标策略版本不存在或待撤回 `batch_id` 不存在。
 - `409 Conflict`：乐观锁版本号冲突或旧版累加器越权提交。
 
-## 5. 二期演进验收预留项
+## 5. 二期演进验收项
 
-- 混合动态微批打包对齐需补充跨规格 `packing_group_id` 五态对拍测试，要求组间零串扰且同组误差 `<= 1e-12`。
-- 灰度影子回滚隔离需支持双版本并行 `shadow_policy_version` 审计对比而不修改主参数累加器状态。
-- 自适应离群分片降权需保证降权因子变动可通过增量对账快照重演复现。
+- ✅ **混合动态微批打包对齐（已交付，`mixed_packing` 子包，`tests/test_mixed_packing.py` 21 项）**：
+  - 帧携带 `packing_group_id`（`from_dict` 兼容 `packing_group`/`group_id`/`grade_id`/`zinc_grade`/`coating_grade`/`grade` 别名，构造器兼容 `grade=`）；新增 `is_empty_measurement`（`EMPTY_MEASUREMENT`）与 `is_late_reading`（`LATE_READING`）掩码原因。
+  - 同一混批内按牌号分组独立归约，每组结果必须与该牌号原始帧独立整批（重新过水位/掩码并以该牌号 `gap_nominal_mm` 归约）的均值/方差/参数步进误差 `<= 1e-12`，摘要一致；逐条/微批/乱序/多分片/填充五态对拍同样 `<= 1e-12`，组间键集合与计数互不串扰。
+  - 焊缝、空测、显式迟到、越水位未来帧、填充、显式掩码、哨兵帧注入极端读数后，分组均值/方差与摘要零变化（最大漂移严格为 `0` 或 `<= 1e-12`）。
+  - 高锌层（Z275≈275 g/m²）读数不得拉高 Z80（≈80）组均值与其按自身目标克重计算的气刀压力/狭缝偏置；`CoatingParamStepper` 按牌号各持一份、版本隔离。
+  - 裁定器对给定卷计划输出 `mixed` 或 `split_by_grade`：给出两方案批次数、跨牌焊缝数（原始顺序 vs 按牌号成块）、碎批数（组长度 < `min_batch_length_m`）、估算耗时/吞吐、残余串牌号风险、归一化效用与逐条中文依据；`target_spread > max_target_spread_gsm` 或残余风险超 `max_cross_grade_risk` 时混批判不可行并硬性改判拆牌；空计划抛 `MixedPackingValidationError`。
+  - 乱序并发（线程池 + `BEGIN IMMEDIATE`/RLock 单连接串行写）提交不同 `pack_id`、同 `pack_id` 幂等重放、摘要冲突拒绝；文件型 WAL 库关闭重开后 `reconcile()` 两次摘要一致、与全部剩余帧直接分组归约偏差 `<= 1e-12` 且摘要一致；撤回某 pack 后对账等价于剔除该分片。
+  - `mixed-pack` CLI 端到端验收退出码 `0` 且 `passed=true`；归约耗时守 `budget_ms`（默认 1000 ms）；tracemalloc N/2N 内存比 `< 3.0`，运行态仅保留 `dict[group][zone]` 累加器（O(牌号×区段)）。
+  - HTTP 契约：`POST /api/v1/galvanizing/packing/adjudicate`、`POST|GET /api/v1/galvanizing/mixed-packs`、`POST /api/v1/galvanizing/mixed-packs/reconcile`、`POST /api/v1/galvanizing/mixed-packs/retract`；`ValueError`→400、`KeyError`→404、版本冲突→409。
+- ⏳ 灰度影子回滚隔离需支持双版本并行 `shadow_policy_version` 审计对比而不修改主参数累加器状态。
+- ⏳ 自适应离群分片降权需保证降权因子变动可通过增量对账快照重演复现。

@@ -44,6 +44,8 @@ class ZincGaugeAligner:
             if f.mask_valid
             and not f.is_padding
             and not f.is_weld_seam
+            and not f.is_empty_measurement
+            and not f.is_late_reading
             and math.isfinite(f.coating_gsm)
             and math.isfinite(f.air_pressure_kpa)
         ]
@@ -109,6 +111,8 @@ class ZincGaugeAligner:
                 not frame.mask_valid
                 or frame.is_padding
                 or frame.is_weld_seam
+                or frame.is_empty_measurement
+                or frame.is_late_reading
                 or not math.isfinite(frame.coating_gsm)
                 or not math.isfinite(frame.air_pressure_kpa)
                 or not math.isfinite(frame.lip_gap_mm)

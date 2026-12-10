@@ -148,6 +148,7 @@ class AirKnifeShardAggregator:
             (
                 f for f in frames
                 if f.mask_valid and not f.is_padding and not f.is_weld_seam
+                and not f.is_empty_measurement and not f.is_late_reading
                 and math.isfinite(f.coating_gsm) and math.isfinite(f.air_pressure_kpa) and math.isfinite(f.lip_gap_mm)
             ),
             key=lambda item: item.canonical_key(),
@@ -209,6 +210,16 @@ class AirKnifeShardAggregator:
                 else:
                     updated[z_idx] = rem
         return self._build_batch(merged_shard_id, total_batch.policy_version, updated)
+
+    @classmethod
+    def build_batch(
+        cls,
+        shard_id: str,
+        policy_version: int,
+        zones: dict[int, ZoneShardAccumulator],
+    ) -> ShardAggregateBatch:
+        """Public deterministic batch builder used by grouped packing and restart reconciliation."""
+        return cls._build_batch(shard_id, policy_version, zones)
 
     @staticmethod
     def _build_batch(

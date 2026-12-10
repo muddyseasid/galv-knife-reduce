@@ -25,6 +25,51 @@ class ZoneShardAccumulator:
     min_key: tuple[str, int, int] | None = None
     max_key: tuple[str, int, int] | None = None
 
+    def to_state_dict(self) -> dict[str, Any]:
+        """Serialize every O(1) accumulator scalar for WAL checkpoint / restart replay."""
+        return {
+            "zone_idx": self.zone_idx,
+            "count": self.count,
+            "anchor_gsm": self.anchor_gsm,
+            "sum_dx_gsm": self.sum_dx_gsm,
+            "comp_dx_gsm": self.comp_dx_gsm,
+            "m2_gsm": self.m2_gsm,
+            "comp_m2_gsm": self.comp_m2_gsm,
+            "anchor_pressure": self.anchor_pressure,
+            "sum_dx_pressure": self.sum_dx_pressure,
+            "comp_dx_pressure": self.comp_dx_pressure,
+            "sum_gap_residual": self.sum_gap_residual,
+            "comp_gap_residual": self.comp_gap_residual,
+            "min_key": list(self.min_key) if self.min_key is not None else None,
+            "max_key": list(self.max_key) if self.max_key is not None else None,
+        }
+
+    @classmethod
+    def from_state_dict(cls, data: dict[str, Any]) -> ZoneShardAccumulator:
+        """Reconstruct an accumulator from its checkpoint state (tuple keys restored)."""
+
+        def _key(value: Any) -> tuple[str, int, int] | None:
+            if value is None:
+                return None
+            return (str(value[0]), int(value[1]), int(value[2]))
+
+        return cls(
+            zone_idx=int(data["zone_idx"]),
+            count=int(data["count"]),
+            anchor_gsm=float(data["anchor_gsm"]),
+            sum_dx_gsm=float(data["sum_dx_gsm"]),
+            comp_dx_gsm=float(data["comp_dx_gsm"]),
+            m2_gsm=float(data["m2_gsm"]),
+            comp_m2_gsm=float(data["comp_m2_gsm"]),
+            anchor_pressure=float(data["anchor_pressure"]),
+            sum_dx_pressure=float(data["sum_dx_pressure"]),
+            comp_dx_pressure=float(data["comp_dx_pressure"]),
+            sum_gap_residual=float(data["sum_gap_residual"]),
+            comp_gap_residual=float(data["comp_gap_residual"]),
+            min_key=_key(data.get("min_key")),
+            max_key=_key(data.get("max_key")),
+        )
+
     @property
     def mean_gsm(self) -> float:
         if self.count == 0:

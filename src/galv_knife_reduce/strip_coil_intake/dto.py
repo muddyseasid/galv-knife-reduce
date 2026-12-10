@@ -22,6 +22,8 @@ class FrameRejectReason(str, Enum):
     SENTINEL_MISSING = "sentinel_missing"
     OUT_OF_RANGE_ZONE = "out_of_range_zone"
     NEGATIVE_SPEED = "negative_speed"
+    EMPTY_MEASUREMENT = "empty_measurement"
+    LATE_READING = "late_reading"
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,19 @@ class CoilGaugeFrame:
     is_padding: bool = False
     mask_valid: bool = True
     shard_id: str = "shard-0"
+    # Phase-2 mixed grade packing: stable group key (zinc coating grade / packing group).
+    packing_group_id: str = "default"
+    # Empty XRF measurement (no strip in gauge aperture) and explicitly late readings.
+    is_empty_measurement: bool = False
+    is_late_reading: bool = False
+    # Optional short grade alias (e.g. "Z275"); folded into packing_group_id when unset.
+    grade: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.grade is not None and str(self.grade).strip():
+            grade_value = str(self.grade).strip()
+            if not str(self.packing_group_id).strip() or self.packing_group_id == "default":
+                object.__setattr__(self, "packing_group_id", grade_value)
 
     def canonical_key(self) -> tuple[str, int, int]:
         """Deterministic merge key invariant across batch splits and shuffles."""
@@ -59,7 +74,32 @@ class CoilGaugeFrame:
             "is_padding": self.is_padding,
             "mask_valid": self.mask_valid,
             "shard_id": self.shard_id,
+            "packing_group_id": self.packing_group_id,
+            "is_empty_measurement": self.is_empty_measurement,
+            "is_late_reading": self.is_late_reading,
+            "grade": self.grade,
         }
+
+    # Accepted payload aliases for the grade/group key used by phase-2 mixed packing APIs.
+    _GROUP_KEY_ALIASES: tuple[str, ...] = (
+        "packing_group_id",
+        "packing_group",
+        "packing_group_key",
+        "group_id",
+        "grade_id",
+        "zinc_grade",
+        "coating_grade",
+        "grade",
+    )
+
+    @classmethod
+    def _extract_group_id(cls, payload: dict[str, Any]) -> str:
+        for key in cls._GROUP_KEY_ALIASES:
+            if key in payload and payload[key] is not None:
+                value = str(payload[key]).strip()
+                if value:
+                    return value
+        return "default"
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> CoilGaugeFrame:
@@ -80,6 +120,9 @@ class CoilGaugeFrame:
                 is_padding=bool(payload.get("is_padding", False)),
                 mask_valid=bool(payload.get("mask_valid", True)),
                 shard_id=str(payload.get("shard_id", "shard-0")),
+                packing_group_id=cls._extract_group_id(payload),
+                is_empty_measurement=bool(payload.get("is_empty_measurement", False)),
+                is_late_reading=bool(payload.get("is_late_reading", False)),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise IntakeValidationError(f"invalid coil gauge frame: {exc}") from exc

@@ -55,8 +55,14 @@ Top:      coordinator.py -> http_api.py / cli.py
 - `commit_batch_shard` 先按 `batch_id` 查重实现幂等重放（摘要一致返回 `idempotent_replay=True`，摘要冲突抛出 `ValueError`），再校验 `expected_version == active_version` 实现乐观锁防并发错写。
 - `publish_policy` 与 `rollback_policy` 均在 `BEGIN IMMEDIATE` 内原子切换 `is_active` 并追加 `coating_audit_rows` 审计记录。
 
-## 4. 二期演进预留挂钩
+## 4. 二期演进挂钩与落地状态
 
-1. **动态混合微批打包对齐（Mixed Dynamic Micro-Batch Packing）**：在 `strip_coil_intake` 与 `airknife_shard_agg` 之间预留按钢种/厚度分组的 `packing_group_id` 键扩展位，二期可在同一微批内混排不同目标克重钢卷而不发生跨组统计串扰。
-2. **双版本灰度影子回滚隔离（Canary Dual-Version Shadow Rollback）**：在 `galv_policy_store` 的策略表与 `coordinator.py` 中预留影子评估通道，允许候选气刀策略在只读影子累加器上并行推演，确认无异常后再原子切换主版本，故障时毫秒级回退零残留。
-3. **异常分片自适应降权与增量对账快照（Adaptive Outlier Downweighting & Incremental Reconciliation）**：在 `dross_anomaly_gate` 与 `airknife_shard_agg` 之间预留连续置信权重乘子接口，二期支持对持续漂移的测厚探头分片实施软降权，并按水位窗口定期落盘增量对账快照。
+1. **动态混合微批打包对齐（Mixed Dynamic Micro-Batch Packing，已落地于 `mixed_packing` 子包）**：
+   - `CoilGaugeFrame` 增加规范键 `packing_group_id`（默认 `"default"`，`from_dict` 接受 `packing_group`/`group_id`/`grade_id`/`zinc_grade`/`coating_grade`/`grade` 别名，构造器接受 `grade=` 并折叠）以及 `is_empty_measurement`、`is_late_reading` 两类零贡献掩码；`StripCoilIntakeService` 新增 `EMPTY_MEASUREMENT`、`LATE_READING` 拒绝原因，摘要令牌纳入组键，`partition_by_shard` 无损携带新字段。
+   - `MixedPackingService.reduce_mixed_pack` 在一次接入后按组切分规范帧，对每个 `(packing_group_id)` 复用 `AirKnifeShardAggregator` 的移位双和归约（按该牌号 `GradeProfile.gap_nominal_mm` 计算狭缝残差），并以该牌号原始帧独立重跑接入+归约作为「各牌号独立整批」基线；`verify_grouped_five_regime` 对每组执行逐条/微批/乱序/多分片/填充五态对拍。
+   - 气刀偏置按牌号隔离：每个 `GradeProfile.to_policy(version)` 生成该牌号目标克重/额定风压/狭缝配方，`CoatingParamStepper` 每组一份、版本严格一致，低锌层误差不再与高锌层读数混池。
+   - `PackingAdjudicator` 对 `mixed`（按牌号成块的一次连轧）与 `split_by_grade`（每牌号独立整批）计算批次数、跨牌焊缝数、碎批数（组长度低于 `min_batch_length_m`）、估算工时/吞吐、残余串牌号风险（目标跨度/过渡数经隔离折扣）与 min-max 归一加权效用；硬闸门（目标跨度、残余风险）优先于效用，平局按 `tie_break_prefer` 裁定，输出结构化 `PackingDecision` 与中文 `basis` 证据链。
+   - 持久化与对账：`GalvPolicyStore` 新增 `mixed_pack_commits` 表与 `commit_mixed_pack`/`retract_mixed_pack`/`list_active_mixed_packs`/`count_audit_events`，`payload_json` 保存每组全部 `ZoneShardAccumulator.to_state_dict()` 标量；`MixedPackingService.reconcile` 重放活动检查点并以规范键序合并，两次重建摘要一致，可与任意参考分组批次比对（`<= 1e-12`）。并发由 `BEGIN IMMEDIATE` + 进程内 RLock + 单连接串行化保证，提交顺序无关性由归约器规范合并保证。
+   - 预算与内存：验收套件计时归约并对照 `budget_ms`；流式分组折叠只保留 `dict[group][zone] -> ZoneShardAccumulator`（O(G·Z) 标量），`tracemalloc` N/2N 比对内存增长比。
+2. **双版本灰度影子回滚隔离（Canary Dual-Version Shadow Rollback，预留）**：在 `galv_policy_store` 的策略表与 `coordinator.py` 中预留影子评估通道，允许候选气刀策略在只读影子累加器上并行推演，确认无异常后再原子切换主版本，故障时毫秒级回退零残留。
+3. **异常分片自适应降权与增量对账快照（Adaptive Outlier Downweighting & Incremental Reconciliation，预留）**：在 `dross_anomaly_gate` 与 `airknife_shard_agg` 之间预留连续置信权重乘子接口，二期支持对持续漂移的测厚探头分片实施软降权，并按水位窗口定期落盘增量对账快照。

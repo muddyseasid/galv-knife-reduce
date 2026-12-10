@@ -13,6 +13,11 @@ from .coating_parity_suite.facade import CoatingParitySuite
 from .dross_anomaly_gate.facade import DrossAnomalyGate
 from .galv_policy_store.dto import CoilShardCommit, GalvPolicyVersion
 from .galv_policy_store.facade import GalvPolicyStore
+from .mixed_packing.dto import (
+    CoilPackingItem,
+    PackingAdjudicationConfig,
+)
+from .mixed_packing.facade import MixedPackingService
 from .strip_coil_intake.dto import CoilGaugeFrame, IntakeConfig
 from .strip_coil_intake.facade import StripCoilIntakeService
 from .zinc_gauge_align.dto import GaugeAlignConfig
@@ -32,6 +37,7 @@ class GalvanizingCoordinator:
 
         active_policy = self._store.get_active_policy()
         self._stepper = CoatingParamStepper(policy_version=active_policy.version)
+        self._mixed_service = MixedPackingService(store=self._store)
         self._committed_shards: dict[str, ShardAggregateBatch] = {}
         self._merged_batch = self._aggregator.reduce_frames(
             [],
@@ -217,6 +223,141 @@ class GalvanizingCoordinator:
             "active_shards": [s.to_dict() for s in shards],
             "audit_rows": [r.to_dict() for r in rows],
         }
+
+    # ------------------------------------------------- phase-2 mixed grade packing
+
+    @staticmethod
+    def _coerce_packing_items(items: Sequence[CoilPackingItem | dict[str, Any]]) -> list[CoilPackingItem]:
+        return [
+            item if isinstance(item, CoilPackingItem) else CoilPackingItem.from_dict(item)
+            for item in items
+        ]
+
+    def adjudicate_mixed_packing_plan(
+        self,
+        coils: Sequence[CoilPackingItem | dict[str, Any]],
+        config: PackingAdjudicationConfig | dict[str, Any] | None = None,
+        grade_profiles: Sequence[Any] | None = None,
+        verification_evidence: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Rule between mixed continuous rolling and per-grade splitting with written basis."""
+        items = self._coerce_packing_items(coils)
+        catalog = MixedPackingService.build_catalog(grade_profiles)
+        cfg = (
+            config
+            if isinstance(config, PackingAdjudicationConfig)
+            else PackingAdjudicationConfig.from_dict(config)
+        )
+        decision = self._mixed_service.adjudicate(items, cfg, catalog, evidence=verification_evidence)
+        return decision.to_dict()
+
+    def submit_mixed_pack(
+        self,
+        pack_id: str,
+        frames: Sequence[CoilGaugeFrame | dict[str, Any]],
+        watermark_ms: int,
+        *,
+        coils: Sequence[CoilPackingItem | dict[str, Any]] | None = None,
+        config: PackingAdjudicationConfig | dict[str, Any] | None = None,
+        grade_profiles: Sequence[Any] | None = None,
+        budget_ms: float = 1000.0,
+        strategy: str | None = None,
+    ) -> dict[str, Any]:
+        """Reduce a multi-grade welded pack by packing_group_id and atomically checkpoint it."""
+        if not str(pack_id).strip():
+            raise ValueError("pack_id is required")
+        frame_objs = [
+            frame if isinstance(frame, CoilGaugeFrame) else CoilGaugeFrame.from_dict(frame)
+            for frame in frames
+        ]
+        catalog = MixedPackingService.build_catalog(grade_profiles)
+        cfg = (
+            config
+            if isinstance(config, PackingAdjudicationConfig)
+            else PackingAdjudicationConfig.from_dict(config)
+        )
+        chosen_strategy = strategy or cfg.tie_break_prefer
+        report = self._mixed_service.reduce_mixed_pack(
+            pack_id,
+            frame_objs,
+            watermark_ms,
+            catalog=catalog,
+            budget_ms=budget_ms,
+            strategy=chosen_strategy,
+        )
+
+        decision_dict: dict[str, Any] | None = None
+        decision = None
+        if coils:
+            zc_max_delta = max(
+                (r["max_delta"] for r in report.zero_contribution.values()), default=0.0
+            )
+            evidence = {
+                "parity_passed": all(g.parity_passed for g in report.groups.values()),
+                "parity_max_delta": max(
+                    (max(g.max_mean_delta, g.max_variance_delta, g.max_param_delta)
+                     for g in report.groups.values()),
+                    default=0.0,
+                ),
+                "zero_contribution_max_delta": zc_max_delta,
+                "within_budget": report.within_budget,
+                "elapsed_ms": report.elapsed_ms,
+                "budget_ms": report.budget_ms,
+            }
+            decision = self._mixed_service.adjudicate(coils, cfg, catalog, evidence=evidence)
+            decision_dict = decision.to_dict()
+
+        outcome = self._mixed_service.commit_report(report, decision=decision)
+        return {
+            "pack_id": pack_id,
+            "applied": outcome.applied,
+            "idempotent_replay": outcome.idempotent_replay,
+            "strategy": outcome.commit.strategy,
+            "policy_version": outcome.commit.policy_version,
+            "watermark_ms": watermark_ms,
+            "group_count": report.group_count,
+            "total_active_count": report.total_active_count,
+            "digest": report.digest,
+            "elapsed_ms": round(report.elapsed_ms, 4),
+            "budget_ms": report.budget_ms,
+            "within_budget": report.within_budget,
+            "reject_counts": report.reject_counts,
+            "groups": {gid: g.to_dict() for gid, g in sorted(report.groups.items())},
+            "decision": decision_dict,
+        }
+
+    def reconcile_mixed_packs(self) -> dict[str, Any]:
+        """Rebuild per-grade state from WAL mixed-pack checkpoints (restart reconciliation)."""
+        return self._mixed_service.reconcile().to_dict()
+
+    def list_mixed_packs(self, limit: int = 50) -> dict[str, Any]:
+        packs = self._store.list_mixed_packs(include_retracted=False)
+        return {
+            "mixed_pack_count": len(packs),
+            "mixed_packs": [p.to_dict() for p in packs[-max(1, limit):]],
+            "audit_event_counts": self._store.count_audit_events(),
+        }
+
+    def retract_mixed_pack(self, pack_id: str, reason: str = "late-mixed-pack-correction") -> dict[str, Any]:
+        """Retract a committed mixed pack and mark its per-group contribution for removal."""
+        return self._mixed_service.retract_pack(pack_id, reason=reason)
+
+    def run_mixed_packing_demo(
+        self,
+        *,
+        coils_per_grade: int = 4,
+        zones_per_coil: int = 6,
+        frames_per_zone: int = 4,
+        budget_ms: float = 1000.0,
+    ) -> dict[str, Any]:
+        """Run the complete phase-2 mixed-packing acceptance scenario (parity/adjudication/replay/budget/memory)."""
+        report = MixedPackingService.run_full_verification(
+            coils_per_grade=coils_per_grade,
+            zones_per_coil=zones_per_coil,
+            frames_per_zone=frames_per_zone,
+            budget_ms=budget_ms,
+        )
+        return report.to_dict()
 
     def run_demo(self) -> dict[str, Any]:
         """Execute full synthetic galvanizing pipeline and five-regime parity verification."""

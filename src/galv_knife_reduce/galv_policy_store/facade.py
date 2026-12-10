@@ -14,6 +14,8 @@ from .dto import (
     CoilShardCommit,
     CommitOutcome,
     GalvPolicyVersion,
+    MixedPackCommit,
+    MixedPackCommitOutcome,
     OptimisticVersionConflictError,
     PolicyNotFoundError,
 )
@@ -31,6 +33,11 @@ class GalvPolicyStore:
         self._conn.row_factory = sqlite3.Row
         self._init_pragmas_and_schema()
         self.bootstrap_default_policy()
+
+    @property
+    def db_path(self) -> str:
+        """Configured SQLite path (``:memory:`` for ephemeral stores)."""
+        return self._db_path
 
     def _init_pragmas_and_schema(self) -> None:
         with self._lock:
@@ -55,6 +62,11 @@ class GalvPolicyStore:
                 "row_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, "
                 "batch_id TEXT NOT NULL, policy_version INTEGER NOT NULL, "
                 "detail_json TEXT NOT NULL, created_ts_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS mixed_pack_commits ("
+                "pack_id TEXT PRIMARY KEY, strategy TEXT NOT NULL, policy_version INTEGER NOT NULL, "
+                "watermark_ms INTEGER NOT NULL, group_count INTEGER NOT NULL, active_count INTEGER NOT NULL, "
+                "digest TEXT NOT NULL, payload_json TEXT NOT NULL, decision_json TEXT NOT NULL DEFAULT '{}', "
+                "retracted INTEGER NOT NULL DEFAULT 0, committed_ts_ms INTEGER NOT NULL);"
             )
 
     @contextmanager
@@ -98,6 +110,33 @@ class GalvPolicyStore:
             quarantined_count=int(row["quarantined_count"]),
             digest=str(row["digest"]),
             payload_json=str(row["payload_json"]),
+            retracted=bool(row["retracted"]),
+            committed_ts_ms=int(row["committed_ts_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_audit(row: sqlite3.Row) -> AuditRow:
+        return AuditRow(
+            row_id=int(row["row_id"]),
+            event_type=str(row["event_type"]),
+            batch_id=str(row["batch_id"]),
+            policy_version=int(row["policy_version"]),
+            detail_json=str(row["detail_json"]),
+            created_ts_ms=int(row["created_ts_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_mixed_pack(row: sqlite3.Row) -> MixedPackCommit:
+        return MixedPackCommit(
+            pack_id=str(row["pack_id"]),
+            strategy=str(row["strategy"]),
+            policy_version=int(row["policy_version"]),
+            watermark_ms=int(row["watermark_ms"]),
+            group_count=int(row["group_count"]),
+            active_count=int(row["active_count"]),
+            digest=str(row["digest"]),
+            payload_json=str(row["payload_json"]),
+            decision_json=str(row["decision_json"]),
             retracted=bool(row["retracted"]),
             committed_ts_ms=int(row["committed_ts_ms"]),
         )
@@ -243,6 +282,97 @@ class GalvPolicyStore:
                 {"reason": reason, "shard_id": str(row["shard_id"])}, now_ms,
             )
             return self._row_to_shard(cur.execute("SELECT * FROM coil_shards WHERE batch_id = ?;", (batch_id,)).fetchone())
+
+    def commit_mixed_pack(self, commit: MixedPackCommit) -> MixedPackCommitOutcome:
+        """Idempotently persist a cross-grade mixed pack checkpoint in one IMMEDIATE transaction."""
+        now_ms = commit.committed_ts_ms or int(time.time() * 1000)
+        with self._immediate_tx() as cur:
+            existing = cur.execute("SELECT * FROM mixed_pack_commits WHERE pack_id = ?;", (commit.pack_id,)).fetchone()
+            if existing is not None:
+                stored = self._row_to_mixed_pack(existing)
+                if stored.digest != commit.digest or stored.payload_json != commit.payload_json:
+                    raise ValueError(f"mixed pack '{commit.pack_id}' committed with a different digest or payload")
+                self._append_audit(
+                    cur, "MIXED_PACK_REPLAY", commit.pack_id, commit.policy_version,
+                    {"digest": stored.digest, "group_count": stored.group_count}, now_ms,
+                )
+                return MixedPackCommitOutcome(False, True, stored.pack_id, stored)
+
+            cur.execute(
+                "INSERT INTO mixed_pack_commits "
+                "(pack_id, strategy, policy_version, watermark_ms, group_count, active_count, "
+                "digest, payload_json, decision_json, retracted, committed_ts_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?);",
+                (
+                    commit.pack_id, commit.strategy, commit.policy_version, commit.watermark_ms,
+                    commit.group_count, commit.active_count, commit.digest, commit.payload_json,
+                    commit.decision_json, now_ms,
+                ),
+            )
+            self._append_audit(
+                cur, "MIXED_PACK_COMMIT", commit.pack_id, commit.policy_version,
+                {
+                    "strategy": commit.strategy,
+                    "watermark_ms": commit.watermark_ms,
+                    "group_count": commit.group_count,
+                    "active_count": commit.active_count,
+                    "digest": commit.digest,
+                },
+                now_ms,
+            )
+            saved = cur.execute("SELECT * FROM mixed_pack_commits WHERE pack_id = ?;", (commit.pack_id,)).fetchone()
+            return MixedPackCommitOutcome(True, False, commit.pack_id, self._row_to_mixed_pack(saved))
+
+    def retract_mixed_pack(
+        self,
+        pack_id: str,
+        reason: str = "late-mixed-pack-correction",
+        ts_ms: int | None = None,
+    ) -> MixedPackCommit:
+        """Mark a committed mixed pack as retracted; its per-group contribution is removed on reconcile."""
+        now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+        with self._immediate_tx() as cur:
+            row = cur.execute("SELECT * FROM mixed_pack_commits WHERE pack_id = ?;", (pack_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"mixed pack '{pack_id}' not found")
+            cur.execute("UPDATE mixed_pack_commits SET retracted = 1 WHERE pack_id = ?;", (pack_id,))
+            self._append_audit(
+                cur, "MIXED_PACK_RETRACT", pack_id, int(row["policy_version"]),
+                {"reason": reason, "strategy": str(row["strategy"]), "digest": str(row["digest"])}, now_ms,
+            )
+            return self._row_to_mixed_pack(
+                cur.execute("SELECT * FROM mixed_pack_commits WHERE pack_id = ?;", (pack_id,)).fetchone()
+            )
+
+    def list_active_mixed_packs(self) -> list[MixedPackCommit]:
+        """Return active mixed packs in deterministic commit order (merge itself is order-invariant)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM mixed_pack_commits WHERE retracted = 0 "
+                "ORDER BY committed_ts_ms ASC, pack_id ASC;"
+            ).fetchall()
+            return [self._row_to_mixed_pack(r) for r in rows]
+
+    def list_mixed_packs(self, include_retracted: bool = False) -> list[MixedPackCommit]:
+        with self._lock:
+            if include_retracted:
+                rows = self._conn.execute(
+                    "SELECT * FROM mixed_pack_commits ORDER BY committed_ts_ms ASC, pack_id ASC;"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM mixed_pack_commits WHERE retracted = 0 "
+                    "ORDER BY committed_ts_ms ASC, pack_id ASC;"
+                ).fetchall()
+            return [self._row_to_mixed_pack(r) for r in rows]
+
+    def count_audit_events(self) -> dict[str, int]:
+        """Aggregate audit event counts for restart reconciliation evidence."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT event_type, COUNT(*) AS n FROM coating_audit_rows GROUP BY event_type;"
+            ).fetchall()
+            return {str(r["event_type"]): int(r["n"]) for r in rows}
 
     def list_active_shards(self, policy_version: int | None = None) -> list[CoilShardCommit]:
         with self._lock:

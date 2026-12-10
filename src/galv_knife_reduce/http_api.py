@@ -22,6 +22,14 @@ from .strip_coil_intake.dto import CoilGaugeFrame, IntakeValidationError
 class GalvHTTPApplication:
     """Testable pure-stdlib JSON request dispatcher for galvanizing reduction endpoints."""
 
+    # Singular / short-path aliases for the phase-2 mixed packing surface.
+    PATH_ALIASES: dict[str, str] = {
+        "/api/v1/galvanizing/mixed-pack": "/api/v1/galvanizing/mixed-packs",
+        "/api/v1/galvanizing/mixed-pack/reconcile": "/api/v1/galvanizing/mixed-packs/reconcile",
+        "/api/v1/galvanizing/mixed-pack/retract": "/api/v1/galvanizing/mixed-packs/retract",
+        "/api/v1/galvanizing/packing": "/api/v1/galvanizing/packing/adjudicate",
+    }
+
     ROUTES: tuple[dict[str, str], ...] = (
         {"method": "GET", "path": "/healthz", "summary": "Liveness and active policy check"},
         {"method": "GET", "path": "/routes", "summary": "List registered API endpoints"},
@@ -30,6 +38,11 @@ class GalvHTTPApplication:
         {"method": "GET", "path": "/api/v1/galvanizing/audit", "summary": "Inspect committed shards and WAL audit rows"},
         {"method": "POST", "path": "/api/v1/galvanizing/rollback", "summary": "Roll back or publish air-knife policy version"},
         {"method": "POST", "path": "/api/v1/galvanizing/retract", "summary": "Retract a committed late coil shard"},
+        {"method": "POST", "path": "/api/v1/galvanizing/packing/adjudicate", "summary": "Adjudicate mixed-grade continuous rolling vs split-by-grade with basis"},
+        {"method": "POST", "path": "/api/v1/galvanizing/mixed-packs", "summary": "Submit a multi-grade welded mixed pack with per-grade group reduction"},
+        {"method": "GET", "path": "/api/v1/galvanizing/mixed-packs", "summary": "List committed mixed packs and audit event counts"},
+        {"method": "POST", "path": "/api/v1/galvanizing/mixed-packs/reconcile", "summary": "Rebuild per-grade state from WAL checkpoints after restart"},
+        {"method": "POST", "path": "/api/v1/galvanizing/mixed-packs/retract", "summary": "Retract a committed mixed pack and remove its per-group contribution"},
     )
 
     def __init__(self, coordinator: GalvanizingCoordinator) -> None:
@@ -56,6 +69,7 @@ class GalvHTTPApplication:
         """Dispatch an HTTP request to domain handlers and return (status_code, json_dict)."""
         parsed = urlparse(raw_path)
         path = parsed.path.rstrip("/") or "/"
+        path = self.PATH_ALIASES.get(path, path)
         query = parse_qs(parsed.query)
         upper_method = method.upper()
 
@@ -160,6 +174,69 @@ class GalvHTTPApplication:
                     raise IntakeValidationError("batch_id is required")
                 reason = str(payload.get("reason", "http-retract"))
                 return (HTTPStatus.OK, self._coordinator.retract_batch(batch_id, reason=reason))
+
+            if upper_method == "POST" and path == "/api/v1/galvanizing/packing/adjudicate":
+                payload = self._parse_json_body(body_bytes)
+                raw_coils = payload.get("coils")
+                if not isinstance(raw_coils, list) or not raw_coils:
+                    raise IntakeValidationError("coils must be a non-empty JSON array")
+                config = payload.get("config")
+                profiles = payload.get("grade_profiles")
+                result = self._coordinator.adjudicate_mixed_packing_plan(
+                    coils=raw_coils,
+                    config=config if isinstance(config, dict) else None,
+                    grade_profiles=profiles if isinstance(profiles, list) else None,
+                )
+                return (HTTPStatus.OK, result)
+
+            if upper_method == "POST" and path == "/api/v1/galvanizing/mixed-packs":
+                payload = self._parse_json_body(body_bytes)
+                pack_id = str(payload.get("pack_id", "")).strip()
+                if not pack_id:
+                    raise IntakeValidationError("pack_id is required")
+                if "watermark_ms" not in payload:
+                    raise IntakeValidationError("watermark_ms is required")
+                watermark_ms = int(payload["watermark_ms"])
+                raw_frames = payload.get("frames")
+                if not isinstance(raw_frames, list):
+                    raise IntakeValidationError("frames must be a JSON array")
+                frames = [CoilGaugeFrame.from_dict(item) for item in raw_frames]
+                raw_coils = payload.get("coils")
+                coils = raw_coils if isinstance(raw_coils, list) else None
+                config = payload.get("config")
+                profiles = payload.get("grade_profiles")
+                budget_ms = float(payload.get("budget_ms", 1000.0))
+                strategy = payload.get("strategy")
+                result = self._coordinator.submit_mixed_pack(
+                    pack_id=pack_id,
+                    frames=frames,
+                    watermark_ms=watermark_ms,
+                    coils=coils,
+                    config=config if isinstance(config, dict) else None,
+                    grade_profiles=profiles if isinstance(profiles, list) else None,
+                    budget_ms=budget_ms,
+                    strategy=str(strategy) if strategy is not None else None,
+                )
+                return (HTTPStatus.OK, result)
+
+            if upper_method == "GET" and path == "/api/v1/galvanizing/mixed-packs":
+                raw_limit = query.get("limit", ["50"])[0]
+                try:
+                    limit = max(1, min(500, int(raw_limit)))
+                except ValueError as exc:
+                    raise IntakeValidationError("limit must be an integer") from exc
+                return (HTTPStatus.OK, self._coordinator.list_mixed_packs(limit=limit))
+
+            if upper_method == "POST" and path == "/api/v1/galvanizing/mixed-packs/reconcile":
+                return (HTTPStatus.OK, self._coordinator.reconcile_mixed_packs())
+
+            if upper_method == "POST" and path == "/api/v1/galvanizing/mixed-packs/retract":
+                payload = self._parse_json_body(body_bytes)
+                pack_id = str(payload.get("pack_id", "")).strip()
+                if not pack_id:
+                    raise IntakeValidationError("pack_id is required")
+                reason = str(payload.get("reason", "http-mixed-retract"))
+                return (HTTPStatus.OK, self._coordinator.retract_mixed_pack(pack_id, reason=reason))
 
             return (
                 HTTPStatus.NOT_FOUND,

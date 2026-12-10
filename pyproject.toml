@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "galv-knife-reduce"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic multi-zone zinc coating shard reduction and dross isolation for hot-dip galvanizing air-knife lines"
 readme = "README.md"
 requires-python = ">=3.11"

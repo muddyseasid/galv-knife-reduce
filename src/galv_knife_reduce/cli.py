@@ -36,11 +36,21 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--items", type=int, default=480, help="Number of gauge frames")
     bench_parser.add_argument("--batches", type=int, default=10, help="Target batch count")
 
-    subparsers.add_parser(
+    fault_parser = subparsers.add_parser(
         "fault-replay",
         aliases=["fuzz"],
         help="Run five-regime parity plus concurrency, retraction, and rollback fault replay",
     )
+
+    mixed_parser = subparsers.add_parser(
+        "mixed-pack",
+        aliases=["mixed", "pack", "mixed-batch", "mixed-grade-pack", "packing"],
+        help="Run phase-2 multi-grade mixed packing adjudication, group parity, restart reconcile, budget and memory checks",
+    )
+    mixed_parser.add_argument("--coils-per-grade", type=int, default=4, help="Coils generated per zinc grade (Z80/Z120/Z275)")
+    mixed_parser.add_argument("--zones", type=int, default=6, help="Zones per coil")
+    mixed_parser.add_argument("--frames-per-zone", type=int, default=4, help="Frames per zone")
+    mixed_parser.add_argument("--budget-ms", type=float, default=1000.0, help="Compute time budget for mixed reduction")
 
     serve_parser = subparsers.add_parser(
         "serve",
@@ -75,6 +85,16 @@ def run_cli(argv: Sequence[str] | None = None, stdout_stream: object | None = No
 
         if args.command in ("fault-replay", "fuzz"):
             result = coordinator.run_fault_replay()
+            print(json.dumps(result, ensure_ascii=False, indent=2), file=out)
+            return 0 if result.get("passed") else 1
+
+        if args.command in ("mixed-pack", "mixed", "pack", "mixed-batch", "mixed-grade-pack", "packing"):
+            result = coordinator.run_mixed_packing_demo(
+                coils_per_grade=max(1, int(args.coils_per_grade)),
+                zones_per_coil=max(1, int(args.zones)),
+                frames_per_zone=max(1, int(args.frames_per_zone)),
+                budget_ms=float(args.budget_ms),
+            )
             print(json.dumps(result, ensure_ascii=False, indent=2), file=out)
             return 0 if result.get("passed") else 1
 

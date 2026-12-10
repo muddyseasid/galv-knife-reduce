@@ -79,6 +79,8 @@ class DrossAnomalyGate:
                 f.mask_valid
                 and not f.is_padding
                 and not f.is_weld_seam
+                and not f.is_empty_measurement
+                and not f.is_late_reading
                 and math.isfinite(f.coating_gsm)
                 and math.isfinite(f.dross_logit)
                 for f in coil_frames
